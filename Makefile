@@ -87,6 +87,10 @@ STATICCHECK ?= ${CURDIR}/bin/staticcheck
 # same version. I doubt the version matters much (or at all).
 ENVTEST_K8S_VERSION ?= 1.26.0
 SETUP_ENVTEST ?= ${CURDIR}/bin/setup-envtest
+# setup-envtest is built standalone (not from vendor/) because its recent versions need newer
+# k8s.io/* libraries than HNC itself uses. Older versions downloaded from a GCS bucket that no
+# longer serves the binaries.
+SETUP_ENVTEST_VERSION ?= v0.25.3
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 GOBIN ?= $(shell go env GOPATH)/bin
@@ -239,7 +243,7 @@ build-controller-gen:
 	go build -o $(CONTROLLER_GEN) sigs.k8s.io/controller-tools/cmd/controller-gen
 
 build-setup-envtest:
-	go build -o $(SETUP_ENVTEST) sigs.k8s.io/controller-runtime/tools/setup-envtest
+	GOBIN=$(dir $(SETUP_ENVTEST)) GOFLAGS=-mod=mod go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(SETUP_ENVTEST_VERSION)
 
 ###################### DEPLOYABLE ARTIFACTS AND ACTIONS #########################
 

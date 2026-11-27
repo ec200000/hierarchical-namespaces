@@ -31,9 +31,11 @@ mkdir -p $(go env GOPATH)/bin
 
 echo "Installing kubebuilder tools"
 K8S_VERSION=1.26.1
-curl -sSLo envtest-bins.tar.gz "https://storage.googleapis.com/kubebuilder-tools/kubebuilder-tools-${K8S_VERSION}-$(go env GOOS)-$(go env GOARCH).tar.gz"
-mkdir /usr/local/kubebuilder
-tar -C /usr/local/kubebuilder --strip-components=1 -zvxf envtest-bins.tar.gz
+# The old storage.googleapis.com/kubebuilder-tools bucket no longer serves these binaries; they're
+# now published as controller-tools GitHub releases (archive layout: controller-tools/envtest/*).
+curl -fsSLo envtest-bins.tar.gz "https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v${K8S_VERSION}/envtest-v${K8S_VERSION}-$(go env GOOS)-$(go env GOARCH).tar.gz"
+mkdir -p /usr/local/kubebuilder/bin
+tar -C /usr/local/kubebuilder/bin --strip-components=2 -zvxf envtest-bins.tar.gz
 
 hack_dir=$(dirname ${BASH_SOURCE})
 cd "$hack_dir/.."

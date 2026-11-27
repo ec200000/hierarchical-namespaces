@@ -3,7 +3,6 @@ package lintcmd
 import (
 	"crypto/sha256"
 	"fmt"
-	"go/build"
 	"go/token"
 	"io"
 	"os"
@@ -29,8 +28,8 @@ import (
 
 // A linter lints Go source code.
 type linter struct {
-	analyzers map[string]*lint.Analyzer
-	cache     *cache.Cache
+	analyzers map[caseFoldedString]*lint.Analyzer
+	cache     cache.Cache
 	opts      options
 }
 
@@ -67,11 +66,11 @@ func newLinter(opts options) (*linter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not compute salt for cache: %s", err)
 	}
-	c.SetSalt(salt)
+	cache.SetSalt(salt)
 
-	analyzers := make(map[string]*lint.Analyzer, len(opts.analyzers))
+	analyzers := make(map[caseFoldedString]*lint.Analyzer, len(opts.analyzers))
 	for _, a := range opts.analyzers {
-		analyzers[a.Analyzer.Name] = a
+		analyzers[makeCaseFoldedString(a.Analyzer.Name)] = a
 	}
 
 	return &linter{
@@ -82,9 +81,11 @@ func newLinter(opts options) (*linter, error) {
 }
 
 type lintResult struct {
-	checkedFiles []string
-	diagnostics  []diagnostic
-	warnings     []string
+	// These fields are exported so that we can gob encode them.
+
+	CheckedFiles []string
+	Diagnostics  []diagnostic
+	Warnings     []string
 }
 
 type options struct {
@@ -109,7 +110,6 @@ func (l *linter) run(bconf buildConfig) (lintResult, error) {
 	if err != nil {
 		return lintResult{}, err
 	}
-	r.FallbackGoVersion = defaultGoVersion()
 	r.GoVersion = l.opts.goVersion
 	r.Stats.PrintAnalyzerMeasurement = l.opts.printAnalyzerMeasurement
 
@@ -148,8 +148,8 @@ func (l *linter) run(bconf buildConfig) (lintResult, error) {
 		}()
 	}
 	res, err := l.lint(r, cfg, l.opts.patterns)
-	for i := range res.diagnostics {
-		res.diagnostics[i].buildName = bconf.Name
+	for i := range res.Diagnostics {
+		res.Diagnostics[i].BuildName = bconf.Name
 	}
 	return res, err
 }
@@ -174,7 +174,7 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 		}
 	}
 
-	analyzerNames := make([]string, 0, len(l.analyzers))
+	analyzerNames := make([]caseFoldedString, 0, len(l.analyzers))
 	for name := range l.analyzers {
 		analyzerNames = append(analyzerNames, name)
 	}
@@ -185,10 +185,10 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 			panic("package has errors but isn't marked as failed")
 		}
 		if res.Failed {
-			out.diagnostics = append(out.diagnostics, failed(res)...)
+			out.Diagnostics = append(out.Diagnostics, failed(res)...)
 		} else {
 			if res.Skipped {
-				out.warnings = append(out.warnings, fmt.Sprintf("skipped package %s because it is too large", res.Package))
+				out.Warnings = append(out.Warnings, fmt.Sprintf("skipped package %s because it is too large", res.Package))
 				continue
 			}
 
@@ -196,8 +196,9 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 				continue
 			}
 
-			out.checkedFiles = append(out.checkedFiles, res.Package.GoFiles...)
-			allowedAnalyzers := filterAnalyzerNames(analyzerNames, res.Config.Checks)
+			out.CheckedFiles = append(out.CheckedFiles, res.Package.GoFiles...)
+			resChecks := makeCaseFoldedStrings(res.Config.Checks)
+			allowedAnalyzers := filterAnalyzerNames(analyzerNames, resChecks)
 			resd, err := res.Load()
 			if err != nil {
 				return out, err
@@ -209,13 +210,13 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 			}
 			// OPT move this code into the 'success' function.
 			for i, diag := range filtered {
-				a := l.analyzers[diag.Category]
+				a := l.analyzers[makeCaseFoldedString(diag.Category)]
 				// Some diag.Category don't map to analyzers, such as "staticcheck"
 				if a != nil {
-					filtered[i].mergeIf = a.Doc.MergeIf
+					filtered[i].MergeIf = a.Doc.MergeIf
 				}
 			}
-			out.diagnostics = append(out.diagnostics, filtered...)
+			out.Diagnostics = append(out.Diagnostics, filtered...)
 
 			for _, obj := range resd.Unused.Used {
 				// Note: a side-effect of this code is that fields in instantiated structs are handled correctly. Even
@@ -233,7 +234,7 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 				used[key] = true
 			}
 
-			if allowedAnalyzers["U1000"] {
+			if allowedAnalyzers[makeCaseFoldedString("U1000")] {
 				for _, obj := range resd.Unused.Unused {
 					key := unusedKey{
 						pkgPath: res.Package.PkgPath,
@@ -254,23 +255,27 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 		if used[uo.key] {
 			continue
 		}
-		out.diagnostics = append(out.diagnostics, diagnostic{
+		out.Diagnostics = append(out.Diagnostics, diagnostic{
 			Diagnostic: runner.Diagnostic{
 				Position: uo.obj.DisplayPosition,
 				Message:  fmt.Sprintf("%s %s is unused", uo.obj.Kind, uo.obj.Name),
 				Category: "U1000",
 			},
-			mergeIf: lint.MergeIfAll,
+			MergeIf: lint.MergeIfAll,
 		})
 	}
 
 	return out, nil
 }
 
-func filterIgnored(diagnostics []diagnostic, res runner.ResultData, allowedAnalyzers map[string]bool) ([]diagnostic, error) {
+func filterIgnored(
+	diagnostics []diagnostic,
+	res runner.ResultData,
+	allowedAnalyzers map[caseFoldedString]bool,
+) ([]diagnostic, error) {
 	couldHaveMatched := func(ig *lineIgnore) bool {
 		for _, c := range ig.Checks {
-			if c == "U1000" {
+			if c.String() == "u1000" {
 				// We never want to flag ignores for U1000,
 				// because U1000 isn't local to a single
 				// package. For example, an identifier may
@@ -300,7 +305,7 @@ func filterIgnored(diagnostics []diagnostic, res runner.ResultData, allowedAnaly
 		for i := range diagnostics {
 			diag := &diagnostics[i]
 			if ig.match(*diag) {
-				diag.severity = severityIgnored
+				diag.Severity = severityIgnored
 			}
 		}
 
@@ -326,7 +331,7 @@ type ignore interface {
 type lineIgnore struct {
 	File    string
 	Line    int
-	Checks  []string
+	Checks  []caseFoldedString
 	Matched bool
 	Pos     token.Position
 }
@@ -337,7 +342,7 @@ func (li *lineIgnore) match(p diagnostic) bool {
 		return false
 	}
 	for _, c := range li.Checks {
-		if m, _ := filepath.Match(c, p.Category); m {
+		if m, _ := filepath.Match(c.String(), makeCaseFoldedString(p.Category).String()); m {
 			li.Matched = true
 			return true
 		}
@@ -345,17 +350,9 @@ func (li *lineIgnore) match(p diagnostic) bool {
 	return false
 }
 
-func (li *lineIgnore) String() string {
-	matched := "not matched"
-	if li.Matched {
-		matched = "matched"
-	}
-	return fmt.Sprintf("%s:%d %s (%s)", li.File, li.Line, strings.Join(li.Checks, ", "), matched)
-}
-
 type fileIgnore struct {
 	File   string
-	Checks []string
+	Checks []caseFoldedString
 }
 
 func (fi *fileIgnore) match(p diagnostic) bool {
@@ -363,7 +360,7 @@ func (fi *fileIgnore) match(p diagnostic) bool {
 		return false
 	}
 	for _, c := range fi.Checks {
-		if m, _ := filepath.Match(c, p.Category); m {
+		if m, _ := filepath.Match(c.String(), makeCaseFoldedString(p.Category).String()); m {
 			return true
 		}
 	}
@@ -394,24 +391,26 @@ func (s severity) String() string {
 // diagnostic represents a diagnostic in some source code.
 type diagnostic struct {
 	runner.Diagnostic
-	severity  severity
-	mergeIf   lint.MergeStrategy
-	buildName string
+
+	// These fields are exported so that we can gob encode them.
+	Severity  severity
+	MergeIf   lint.MergeStrategy
+	BuildName string
 }
 
 func (p diagnostic) equal(o diagnostic) bool {
 	return p.Position == o.Position &&
 		p.End == o.End &&
 		p.Message == o.Message &&
-		p.Category == o.Category &&
-		p.severity == o.severity &&
-		p.mergeIf == o.mergeIf &&
-		p.buildName == o.buildName
+		makeCaseFoldedString(p.Category) == makeCaseFoldedString(o.Category) &&
+		p.Severity == o.Severity &&
+		p.MergeIf == o.MergeIf &&
+		p.BuildName == o.BuildName
 }
 
 func (p *diagnostic) String() string {
-	if p.buildName != "" {
-		return fmt.Sprintf("%s [%s] (%s)", p.Message, p.buildName, p.Category)
+	if p.BuildName != "" {
+		return fmt.Sprintf("%s [%s] (%s)", p.Message, p.BuildName, p.Category)
 	} else {
 		return fmt.Sprintf("%s (%s)", p.Message, p.Category)
 	}
@@ -427,6 +426,11 @@ func failed(res runner.Result) []diagnostic {
 			if len(msg) != 0 && msg[0] == '\n' {
 				// TODO(dh): See https://github.com/golang/go/issues/32363
 				msg = msg[1:]
+			}
+
+			cat := "compile"
+			if e.Kind == packages.ParseError {
+				cat = "config"
 			}
 
 			var posn token.Position
@@ -449,16 +453,16 @@ func failed(res runner.Result) []diagnostic {
 				var err error
 				posn, _, err = parsePos(e.Pos)
 				if err != nil {
-					panic(fmt.Sprintf("internal error: %s", e))
+					panic(fmt.Sprintf("internal error: %s", err))
 				}
 			}
 			diag := diagnostic{
 				Diagnostic: runner.Diagnostic{
 					Position: posn,
 					Message:  msg,
-					Category: "compile",
+					Category: cat,
 				},
-				severity: severityError,
+				Severity: severityError,
 			}
 			diagnostics = append(diagnostics, diag)
 		case error:
@@ -468,7 +472,7 @@ func failed(res runner.Result) []diagnostic {
 					Message:  e.Error(),
 					Category: "compile",
 				},
-				severity: severityError,
+				Severity: severityError,
 			}
 			diagnostics = append(diagnostics, diag)
 		}
@@ -489,11 +493,11 @@ type unusedPair struct {
 	obj unused.Object
 }
 
-func success(allowedAnalyzers map[string]bool, res runner.ResultData) []diagnostic {
+func success(allowedAnalyzers map[caseFoldedString]bool, res runner.ResultData) []diagnostic {
 	diags := res.Diagnostics
 	var diagnostics []diagnostic
 	for _, diag := range diags {
-		if !allowedAnalyzers[diag.Category] {
+		if !allowedAnalyzers[makeCaseFoldedString(diag.Category)] {
 			continue
 		}
 		diagnostics = append(diagnostics, diagnostic{Diagnostic: diag})
@@ -501,42 +505,36 @@ func success(allowedAnalyzers map[string]bool, res runner.ResultData) []diagnost
 	return diagnostics
 }
 
-func defaultGoVersion() string {
-	tags := build.Default.ReleaseTags
-	v := tags[len(tags)-1][2:]
-	return v
-}
+func filterAnalyzerNames(allAnalyzers []caseFoldedString, selection []caseFoldedString) map[caseFoldedString]bool {
+	allowedChecks := map[caseFoldedString]bool{}
 
-func filterAnalyzerNames(analyzers []string, checks []string) map[string]bool {
-	allowedChecks := map[string]bool{}
-
-	for _, check := range checks {
+	for _, check := range selection {
 		b := true
-		if len(check) > 1 && check[0] == '-' {
+		if check.Length() > 1 && check.Index(0) == '-' {
 			b = false
-			check = check[1:]
+			check = check.Slice(1, -1)
 		}
-		if check == "*" || check == "all" {
+		if check.String() == "*" || check.String() == "all" {
 			// Match all
-			for _, c := range analyzers {
-				allowedChecks[c] = b
+			for _, a := range allAnalyzers {
+				allowedChecks[a] = b
 			}
-		} else if strings.HasSuffix(check, "*") {
+		} else if strings.HasSuffix(check.String(), "*") {
 			// Glob
-			prefix := check[:len(check)-1]
-			isCat := strings.IndexFunc(prefix, func(r rune) bool { return unicode.IsNumber(r) }) == -1
+			prefix := check.Slice(0, check.Length()-1)
+			isCat := strings.IndexFunc(prefix.String(), unicode.IsNumber) == -1
 
-			for _, a := range analyzers {
-				idx := strings.IndexFunc(a, func(r rune) bool { return unicode.IsNumber(r) })
+			for _, a := range allAnalyzers {
+				idx := strings.IndexFunc(a.String(), unicode.IsNumber)
 				if isCat {
 					// Glob is S*, which should match S1000 but not SA1000
-					cat := a[:idx]
+					cat := a.Slice(0, idx)
 					if prefix == cat {
 						allowedChecks[a] = b
 					}
 				} else {
 					// Glob is S1*
-					if strings.HasPrefix(a, prefix) {
+					if strings.HasPrefix(a.String(), prefix.String()) {
 						allowedChecks[a] = b
 					}
 				}
@@ -549,7 +547,10 @@ func filterAnalyzerNames(analyzers []string, checks []string) map[string]bool {
 	return allowedChecks
 }
 
-var posRe = regexp.MustCompile(`^(.+?):(\d+)(?::(\d+)?)?`)
+// Note that the file name is optional and can be empty because of //line
+// directives of the form "//line :1" (but not "//line :1:1"). See
+// https://go.dev/issue/24183 and https://staticcheck.dev/issues/1582.
+var posRe = regexp.MustCompile(`^(?:(.+?):)?(\d+)(?::(\d+)?)?`)
 
 func parsePos(pos string) (token.Position, int, error) {
 	if pos == "-" || pos == "" {
@@ -557,7 +558,7 @@ func parsePos(pos string) (token.Position, int, error) {
 	}
 	parts := posRe.FindStringSubmatch(pos)
 	if parts == nil {
-		return token.Position{}, 0, fmt.Errorf("internal error: malformed position %q", pos)
+		return token.Position{}, 0, fmt.Errorf("malformed position %q", pos)
 	}
 	file := parts[1]
 	line, _ := strconv.Atoi(parts[2])
